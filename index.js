@@ -834,39 +834,41 @@ async function closeTicket(interaction) {
 // smaller box; plain content does not.
 const GAP = '\u200b'; // zero-width space — Discord collapses truly-empty lines right after a "# heading", but not lines with invisible content like this.
 
-function buildUploadContent({ name, link, password, preview, filepath }) {
-  const lines = [
-    `# ${name}`,
-    GAP, GAP,
-  ];
+// Name of each upload command's category, shown small under the title.
+const UPLOAD_CATEGORY_LABELS = {
+  revupload: 'REV',
+  citizenupload: 'Citizen',
+  carbineupload: 'Carbine',
+  nightcitizenupload: 'Night Citizen',
+  owncitizenupload: 'Own Citizen',
+  ownclothesupload: 'Own Clothes',
+  ownminimapupload: 'Own Minimap',
+};
 
-  if (filepath) {
-    lines.push(`**File Path:** ${filepath}`, '', '');
-  }
-
-  lines.push(
-    `**Link:** [Download](${link})`,
-    '',
-    '',
-    `**Password:** ${password}`,
-  );
-
-  // Shown as a plain clickable link inside the box. (Discord does not build
-  // video preview cards for links inside this kind of message.)
-  if (preview) {
-    lines.push('', '', `**Preview:** ${preview}`);
-  }
-
-  return lines.join('\n');
+// Title block: big heading, with the category as small text under it.
+function buildUploadTitle({ name, category }) {
+  return category ? `# ${name}\n-# ${category}` : `# ${name}`;
 }
 
-// ---- Upload post = one boxed container (like the Team-Panel.com posts) ----
-//   [ title / File Path / Link / Password / Preview ]
-//   ───────────────
-//   [ screenshots gallery ]            <- only if screenshots were attached
+// Details block: File path / Password (and the raw Link or Preview text only
+// when there is no valid URL to turn into a button).
+function buildUploadDetails({ filepath, password, rawLink, rawPreview }) {
+  const rows = [];
+  if (filepath) rows.push(`**File path:** ${filepath}`);
+  if (rawLink) rows.push(`**Link:** ${rawLink}`);
+  rows.push(`**Password:** ${password}`);
+  if (rawPreview) rows.push(`**Preview:** ${rawPreview}`);
+  return rows.join('\n\n');
+}
+
+// ---- Upload post = ONE wide boxed container (Style B) ----
+//   # Title
+//   -# Category
+//   File path / Password
+//   [ preview thumbnail + screenshots gallery ]   <- only if available
+//   [ Download ]  [ Watch preview ]               <- link buttons INSIDE the box
 //   ───────────────
 //   -# Uploaded by Vicious FamQ
-// + a "Download" link button under the box.
 const UPLOAD_ACCENT_COLOR = 0x5865F2;
 
 // Returns a usable absolute URL, or null. Discord rejects the WHOLE message if
@@ -880,8 +882,11 @@ function toValidUrl(raw) {
   return u;
 }
 
-// Returns a thumbnail URL for YouTube links (youtu.be, watch?v=, shorts, embed, live), else null.
-function getYouTubeThumbnail(url) {
+// ---- Preview thumbnails (so the preview image sits INSIDE the box) ----
+// Components-V2 boxes can't contain a video player, and Discord does not build
+// link-preview cards inside them, so we fetch a thumbnail ourselves and show it
+// in the box's gallery. Anything that fails just returns null (never throws).
+function getYouTubeId(url) {
   try {
     const u = new URL(url);
     const host = u.hostname.replace(/^www\.|^m\./, '');
@@ -894,8 +899,89 @@ function getYouTubeThumbnail(url) {
         if (m) id = m[1];
       }
     }
-    return id && /^[\w-]{6,}$/.test(id) ? `https://img.youtube.com/vi/${id}/hqdefault.jpg` : null;
+    return id && /^[\w-]{6,}$/.test(id) ? id : null;
   } catch { return null; }
+}
+
+// Don't let the bot be pointed at localhost / private network addresses.
+function isSafePublicUrl(url) {
+  try {
+    const u = new URL(url);
+    if (!/^https?:$/.test(u.protocol)) return false;
+    const h = u.hostname.toLowerCase();
+    if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return false;
+    if (/^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return false;
+    if (h === '::1' || h.startsWith('[')) return false;
+    return true;
+  } catch { return false; }
+}
+
+function fetchWithTimeout(url, opts = {}, ms = 4000) {
+  return fetch(url, {
+    redirect: 'follow',
+    ...opts,
+    signal: AbortSignal.timeout(ms),
+    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PreviewFetcher/1.0)', ...(opts.headers || {}) },
+  });
+}
+
+function decodeHtmlEntities(str) {
+  return str.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+}
+
+// Pulls og:image / twitter:image out of a page's HTML (attribute order can be either way).
+function extractOgImage(html, pageUrl) {
+  const metas = html.match(/<meta\b[^>]*>/gi) || [];
+  for (const wanted of ['og:image:secure_url', 'og:image', 'twitter:image', 'twitter:image:src']) {
+    for (const tag of metas) {
+      const key = (tag.match(/\b(?:property|name)\s*=\s*["']([^"']+)["']/i) || [])[1];
+      if (!key || key.toLowerCase() !== wanted) continue;
+      const content = (tag.match(/\bcontent\s*=\s*["']([^"']+)["']/i) || [])[1];
+      if (!content) continue;
+      try { return new URL(decodeHtmlEntities(content), pageUrl).href; } catch { /* try next */ }
+    }
+  }
+  return null;
+}
+
+// Returns an https image URL to show inside the box, or null if none could be found.
+async function resolvePreviewThumbnail(url) {
+  try {
+    if (!isSafePublicUrl(url)) return null;
+
+    // YouTube: use the widescreen thumbnail when it exists (no black bars),
+    // otherwise the standard one.
+    const ytId = getYouTubeId(url);
+    if (ytId) {
+      const maxres = `https://img.youtube.com/vi/${ytId}/maxresdefault.jpg`;
+      const r = await fetchWithTimeout(maxres, { method: 'HEAD' }, 3000).catch(() => null);
+      return r?.ok ? maxres : `https://img.youtube.com/vi/${ytId}/hqdefault.jpg`;
+    }
+
+    // Streamable: its official oEmbed endpoint returns the thumbnail.
+    const host = new URL(url).hostname.replace(/^www\./, '');
+    if (host === 'streamable.com') {
+      const r = await fetchWithTimeout(`https://api.streamable.com/oembed.json?url=${encodeURIComponent(url)}`, {}, 4000).catch(() => null);
+      if (r?.ok) {
+        const j = await r.json().catch(() => null);
+        let t = j?.thumbnail_url;
+        if (t) {
+          if (t.startsWith('//')) t = `https:${t}`;
+          if (/^https?:\/\//i.test(t)) return t;
+        }
+      }
+      // fall through to the generic page lookup below
+    }
+
+    // Everything else (Medal, Twitch clips, Google Drive, …): the page's og:image.
+    const r = await fetchWithTimeout(url, {}, 4000);
+    if (!r.ok || !/text\/html/i.test(r.headers.get('content-type') || '')) return null;
+    const html = (await r.text()).slice(0, 300000);
+    const img = extractOgImage(html, url);
+    return img && /^https?:\/\//i.test(img) ? img : null;
+  } catch {
+    return null;
+  }
 }
 
 const IMAGE_EXT_BY_TYPE = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp' };
@@ -904,7 +990,7 @@ function isImageAttachment(att) {
   return !!att.contentType?.startsWith('image/') || (!att.contentType && /\.(png|jpe?g|gif|webp)$/i.test(att.name || ''));
 }
 
-function buildUploadPayload({ name, link, password, preview, filepath, screenshots }) {
+async function buildUploadPayload({ name, category, link, password, preview, filepath, screenshots }) {
   const notes = [];
 
   // Only images can go in the gallery. Anything else is skipped (with a note)
@@ -923,16 +1009,23 @@ function buildUploadPayload({ name, link, password, preview, filepath, screensho
 
   const downloadUrl = toValidUrl(link);
   if (!downloadUrl) {
-    notes.push('⚠️ The download link isn\'t a valid URL (or is over 512 characters), so the Download button was left out.');
+    notes.push('⚠️ The download link isn\'t a valid URL (or is over 512 characters), so the Download button was left out and the link is shown as plain text.');
   }
 
   const previewUrl = preview ? toValidUrl(preview) : null;
-  const thumbUrl = previewUrl ? getYouTubeThumbnail(previewUrl) : null;
+  const thumbUrl = previewUrl ? await resolvePreviewThumbnail(previewUrl) : null;
 
   const container = new ContainerBuilder()
     .setAccentColor(UPLOAD_ACCENT_COLOR)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(buildUploadTitle({ name, category })))
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(false).setSpacing(SeparatorSpacingSize.Small))
     .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(buildUploadContent({ name, link: downloadUrl || link, password, preview, filepath })),
+      new TextDisplayBuilder().setContent(buildUploadDetails({
+        filepath,
+        password,
+        rawLink: downloadUrl ? null : link,
+        rawPreview: preview && !previewUrl ? preview : null,
+      })),
     );
 
   const galleryItems = [];
@@ -940,33 +1033,31 @@ function buildUploadPayload({ name, link, password, preview, filepath, screensho
   for (const f of files) galleryItems.push(new MediaGalleryItemBuilder().setURL(`attachment://${f.name}`));
   if (galleryItems.length) {
     container
-      .addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small))
+      .addSeparatorComponents(new SeparatorBuilder().setDivider(false).setSpacing(SeparatorSpacingSize.Small))
       .addMediaGalleryComponents(new MediaGalleryBuilder().addItems(galleryItems.slice(0, 10)));
+  }
+
+  // Link buttons live INSIDE the box, in one row.
+  const buttons = [];
+  if (downloadUrl) {
+    buttons.push(new ButtonBuilder().setLabel('Download').setEmoji('⬇️').setStyle(ButtonStyle.Link).setURL(downloadUrl));
+  }
+  if (previewUrl) {
+    buttons.push(new ButtonBuilder().setLabel('Watch preview').setEmoji('▶️').setStyle(ButtonStyle.Link).setURL(previewUrl));
+  }
+  if (buttons.length) {
+    container
+      .addSeparatorComponents(new SeparatorBuilder().setDivider(false).setSpacing(SeparatorSpacingSize.Small))
+      .addActionRowComponents(new ActionRowBuilder().addComponents(...buttons));
   }
 
   container
     .addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small))
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# Uploaded by ${UPLOADER_TAG}`));
 
-  const components = [container];
-  if (previewUrl) {
-    components.push(
-      new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setLabel('Preview').setStyle(ButtonStyle.Link).setURL(previewUrl),
-      ),
-    );
-  }
-  if (downloadUrl) {
-    components.push(
-      new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setLabel('Download').setStyle(ButtonStyle.Link).setURL(downloadUrl),
-      ),
-    );
-  }
-
-  const payload = { components, flags: MessageFlags.IsComponentsV2 };
+  const payload = { components: [container], flags: MessageFlags.IsComponentsV2 };
   if (files.length) payload.files = files;
-  return { payload, notes, previewUrl };
+  return { payload, notes, previewUrl, thumbUrl };
 }
 
 // =========================================
@@ -2128,12 +2219,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
     const targetChannelId = COMMAND_CHANNEL_MAP[interaction.commandName];
     const targetChannel = await client.channels.fetch(targetChannelId);
 
-    const { payload, notes, previewUrl } = buildUploadPayload({ name, link, password, preview, filepath, screenshots });
+    const { payload, notes, previewUrl, thumbUrl } = await buildUploadPayload({ name, category: UPLOAD_CATEGORY_LABELS[interaction.commandName], link, password, preview, filepath, screenshots });
     await targetChannel.send(payload);
-    // Components-V2 boxes can't contain a video player, so the preview link is also
-    // sent as a normal message right under the box: Discord auto-embeds a playable
-    // player for YouTube and most other video links.
-    if (previewUrl) await targetChannel.send({ content: previewUrl }).catch(() => {});
+    // The preview image now lives inside the box, so the link is NOT posted a
+    // second time (that was the duplicate YouTube preview). Only when no
+    // thumbnail could be found do we fall back to posting the bare link under
+    // the box, so Discord can still build its own preview card for it.
+    if (previewUrl && !thumbUrl) {
+      await targetChannel.send({ content: previewUrl }).catch(() => {});
+      notes.push('ℹ️ No thumbnail could be loaded for that preview link, so its own preview card was posted under the box instead.');
+    }
 
     return interaction.editReply({
       content: `✅ Posted in <#${targetChannelId}>!${notes.length ? `\n\n${notes.join('\n')}` : ''}`,
